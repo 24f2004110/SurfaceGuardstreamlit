@@ -1,24 +1,23 @@
 import numpy as np
-import pandas as pd
-import streamlit as st
 import torch
-import torch.nn.functional as F
+import gradio as gr
 import segmentation_models_pytorch as smp
 from PIL import Image
 
 CLASSES = ["defect_a", "defect_b", "defect_c", "defect_d"]
+HEIGHT, WIDTH = 128, 800
+DEVICE = torch.device("cpu")
 COLORS = {"defect_a": (255, 0, 0), "defect_b": (0, 200, 0),
           "defect_c": (0, 120, 255), "defect_d": (255, 200, 0)}
 
-# >>> REPLACE with the values from your notebook ("Best class-specific settings")
+# >>> REPLACE with the values printed by your notebook ("Best class-specific settings")
+#     or from weighted_ensemble_best_settings.csv
 SETTINGS = {
     "defect_a": dict(tau=0.5, area=100, gate=0.15),
     "defect_b": dict(tau=0.5, area=0, gate=0.35),
     "defect_c": dict(tau=0.5, area=200, gate=0.15),
     "defect_d": dict(tau=0.3, area=100, gate=0.1),
 }
-
-
 
 # (arch, encoder, checkpoint file, ensemble weight)
 MODEL_SPECS = [
@@ -27,23 +26,25 @@ MODEL_SPECS = [
 ]
 
 
-@st.cache_resource(show_spinner="Loading models...")
-def load_models():
-    models = []
-    for arch, enc, ckpt, w in MODEL_SPECS:
-        m = smp.create_model(
-            arch, encoder_name=enc, encoder_weights=None, in_channels=1,
-            classes=len(CLASSES), activation=None,
-            aux_params=dict(pooling="avg", dropout=0.2, classes=len(CLASSES)))
-        m.load_state_dict(torch.load(ckpt, map_location="cpu", weights_only=True))
-        models.append((m.eval(), w))
-    return models
+def build_model(arch, encoder):
+    return smp.create_model(
+        arch, encoder_name=encoder, encoder_weights=None,
+        in_channels=1, classes=len(CLASSES), activation=None,
+        aux_params=dict(pooling="avg", dropout=0.2, classes=len(CLASSES)),
+    )
+
+
+MODELS = []
+for arch, enc, ckpt, w in MODEL_SPECS:
+    m = build_model(arch, enc)
+    m.load_state_dict(torch.load(ckpt, map_location=DEVICE, weights_only=True))
+    MODELS.append((m.to(DEVICE).eval(), w))
 
 
 @torch.no_grad()
-def ensemble_predict(models, x):
+def ensemble_predict(x):
     seg_sum, cls_sum, wsum = 0, 0, 0.0
-    for m, w in models:
+    for m, w in MODELS:
         for dims in ((), (-1,), (-2,), (-1, -2)):
             xi = x.flip(dims) if dims else x
             seg, cls = m(xi)
@@ -56,35 +57,24 @@ def ensemble_predict(models, x):
     return seg_sum / wsum, cls_sum / wsum
 
 
-def preprocess(img):
-    """Keep the image's own size. The models are fully convolutional, but they need
-    height and width divisible by 32, so pad (not resize) and crop back afterwards."""
+def preprocess(img: Image.Image):
     img = img.convert("L")
-    w, h = img.size
+    if img.size != (WIDTH, HEIGHT):
+        img = img.resize((WIDTH, HEIGHT))
     arr = np.asarray(img, dtype=np.float32) / 255.0
-    arr = (arr - arr.mean()) / max(float(arr.std()), 0.05)
-    x = torch.from_numpy(arr[None, None].copy())
-    pad_h, pad_w = (-h) % 32, (-w) % 32
-    if pad_h or pad_w:
-        x = F.pad(x, (0, pad_w, 0, pad_h), mode="replicate")
-    return img, x, (h, w)
+    arr = (arr - arr.mean()) / max(float(arr.std()), 0.05)   # same as training
+    return img, torch.from_numpy(arr[None, None].copy())
 
 
-st.title("Industrial Surface Defect Segmentation")
-st.caption("U-Net (EfficientNet-B3) 70% + FPN (ResNet34) 30%, with flip TTA. "
-           "Colours: A red, B green, C blue, D yellow.")
-
-models = load_models()
-upload = st.file_uploader("Upload a surface image (any size)", type=["jpg", "jpeg", "png"])
-
-if upload is not None:
-    gray, x, (h, w) = preprocess(Image.open(upload))
-    with st.spinner("Predicting..."):
-        seg, cls = ensemble_predict(models, x)
-    seg, cls = seg[0, :, :h, :w].numpy(), cls[0].numpy()   # crop padding away
+def predict(img):
+    if img is None:
+        return None, {}
+    gray, x = preprocess(img)
+    seg, cls = ensemble_predict(x.to(DEVICE))
+    seg, cls = seg[0].numpy(), cls[0].numpy()
 
     overlay = np.stack([np.asarray(gray)] * 3, axis=-1).astype(np.float32)
-    rows = []
+    report = {}
     for c, name in enumerate(CLASSES):
         s = SETTINGS[name]
         mask = seg[c] >= s["tau"]
@@ -92,11 +82,22 @@ if upload is not None:
             mask[:] = False
         if mask.any():
             overlay[mask] = 0.5 * overlay[mask] + 0.5 * np.array(COLORS[name])
-        rows.append({"class": name, "defect found": bool(mask.any()),
-                     "pixels": int(mask.sum()), "presence score": round(float(cls[c]), 3)})
+        report[name] = {"defect_found": bool(mask.any()),
+                        "pixels": int(mask.sum()),
+                        "presence_score": round(float(cls[c]), 3)}
+    return Image.fromarray(overlay.astype(np.uint8)), report
 
-    st.image(gray, caption="Input (grayscale)", use_container_width=True)
-    st.image(Image.fromarray(overlay.astype(np.uint8)),
-             caption="Predicted defects", use_container_width=True)
-    st.dataframe(pd.DataFrame(rows), hide_index=True, use_container_width=True)
+
+demo = gr.Interface(
+    fn=predict,
+    inputs=gr.Image(type="pil", label="Surface image (128x800)"),
+    outputs=[gr.Image(label="Predicted defects (overlay)"), gr.JSON(label="Per-class result")],
+    title="Industrial Surface Defect Segmentation",
+    description="U-Net (EfficientNet-B3) + FPN (ResNet34) ensemble with flip TTA. "
+                "Colours: A red, B green, C blue, D yellow.",
+)
+
+if __name__ == "__main__":
+    demo.launch()
+
 
