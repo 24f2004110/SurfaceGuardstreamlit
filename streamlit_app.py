@@ -12,10 +12,10 @@ COLORS = {"defect_a": (255, 0, 0), "defect_b": (0, 200, 0),
 
 # >>> REPLACE with the values from your notebook ("Best class-specific settings")
 SETTINGS = {
-    "defect_a": dict(tau=0.5, area=100, gate=0.2),
-    "defect_b": dict(tau=0.5, area=100, gate=0.2),
-    "defect_c": dict(tau=0.5, area=100, gate=0.2),
-    "defect_d": dict(tau=0.5, area=100, gate=0.2),
+    "defect_a": dict(tau=0.5, area=100, gate=0.15),
+    "defect_b": dict(tau=0.5, area=0, gate=0.35),
+    "defect_c": dict(tau=0.5, area=200, gate=0.15),
+    "defect_d": dict(tau=0.3, area=100, gate=0.1),
 }
 
 # (arch, encoder, checkpoint file, ensemble weight)
