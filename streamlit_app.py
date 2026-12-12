@@ -6,16 +6,16 @@ import segmentation_models_pytorch as smp
 from PIL import Image
 
 CLASSES = ["defect_a", "defect_b", "defect_c", "defect_d"]
-HEIGHT, WIDTH = 128, 800          # size the models were trained on
+HEIGHT, WIDTH = 128, 800
 COLORS = {"defect_a": (255, 0, 0), "defect_b": (0, 200, 0),
           "defect_c": (0, 120, 255), "defect_d": (255, 200, 0)}
 
 # >>> REPLACE with the values from your notebook ("Best class-specific settings")
 SETTINGS = {
-    "defect_a": dict(tau=0.5, area=100, gate=0.15),
-    "defect_b": dict(tau=0.5, area=0, gate=0.35),
-    "defect_c": dict(tau=0.5, area=200, gate=0.15),
-    "defect_d": dict(tau=0.3, area=100, gate=0.1),
+    "defect_a": dict(tau=0.5, area=100, gate=0.2),
+    "defect_b": dict(tau=0.5, area=100, gate=0.2),
+    "defect_c": dict(tau=0.5, area=100, gate=0.2),
+    "defect_d": dict(tau=0.5, area=100, gate=0.2),
 }
 
 # (arch, encoder, checkpoint file, ensemble weight)
@@ -55,13 +55,12 @@ def ensemble_predict(models, x):
 
 
 def preprocess(img):
-    """Model input is always 128x800 (what it was trained on).
-    The original-size grayscale image is returned too, for display."""
-    gray_orig = img.convert("L")
-    gray_model = gray_orig if gray_orig.size == (WIDTH, HEIGHT) else gray_orig.resize((WIDTH, HEIGHT))
-    arr = np.asarray(gray_model, dtype=np.float32) / 255.0
+    img = img.convert("L")
+    if img.size != (WIDTH, HEIGHT):
+        img = img.resize((WIDTH, HEIGHT))
+    arr = np.asarray(img, dtype=np.float32) / 255.0
     arr = (arr - arr.mean()) / max(float(arr.std()), 0.05)
-    return gray_orig, torch.from_numpy(arr[None, None].copy())
+    return img, torch.from_numpy(arr[None, None].copy())
 
 
 st.title("Industrial Surface Defect Segmentation")
@@ -69,11 +68,10 @@ st.caption("U-Net (EfficientNet-B3) 70% + FPN (ResNet34) 30%, with flip TTA. "
            "Colours: A red, B green, C blue, D yellow.")
 
 models = load_models()
-upload = st.file_uploader("Upload a surface image", type=["jpg", "jpeg", "png"])
+upload = st.file_uploader("Upload a surface image (128x800)", type=["jpg", "jpeg", "png"])
 
 if upload is not None:
     gray, x = preprocess(Image.open(upload))
-    orig_w, orig_h = gray.size
     with st.spinner("Predicting..."):
         seg, cls = ensemble_predict(models, x)
     seg, cls = seg[0].numpy(), cls[0].numpy()
@@ -82,19 +80,15 @@ if upload is not None:
     rows = []
     for c, name in enumerate(CLASSES):
         s = SETTINGS[name]
-        mask = seg[c] >= s["tau"]                       # decisions made at 128x800
+        mask = seg[c] >= s["tau"]
         if mask.sum() < s["area"] or cls[c] < s["gate"]:
             mask[:] = False
-        pixels = int(mask.sum())
         if mask.any():
-            # stretch the mask back to the original image size for display only
-            m_full = np.asarray(Image.fromarray(mask.astype(np.uint8) * 255)
-                                .resize((orig_w, orig_h), Image.NEAREST)) > 0
-            overlay[m_full] = 0.5 * overlay[m_full] + 0.5 * np.array(COLORS[name])
+            overlay[mask] = 0.5 * overlay[mask] + 0.5 * np.array(COLORS[name])
         rows.append({"class": name, "defect found": bool(mask.any()),
-                     "pixels (at 128x800)": pixels, "presence score": round(float(cls[c]), 3)})
+                     "pixels": int(mask.sum()), "presence score": round(float(cls[c]), 3)})
 
-    st.image(gray, caption=f"Input (grayscale, {orig_w}x{orig_h})", use_container_width=True)
+    st.image(gray, caption="Input (grayscale)", use_container_width=True)
     st.image(Image.fromarray(overlay.astype(np.uint8)),
              caption="Predicted defects", use_container_width=True)
     st.dataframe(pd.DataFrame(rows), hide_index=True, use_container_width=True)
