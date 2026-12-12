@@ -2,11 +2,11 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 import torch
+import torch.nn.functional as F
 import segmentation_models_pytorch as smp
 from PIL import Image
 
 CLASSES = ["defect_a", "defect_b", "defect_c", "defect_d"]
-HEIGHT, WIDTH = 128, 800
 COLORS = {"defect_a": (255, 0, 0), "defect_b": (0, 200, 0),
           "defect_c": (0, 120, 255), "defect_d": (255, 200, 0)}
 
@@ -17,6 +17,8 @@ SETTINGS = {
     "defect_c": dict(tau=0.5, area=200, gate=0.15),
     "defect_d": dict(tau=0.3, area=100, gate=0.1),
 }
+
+
 
 # (arch, encoder, checkpoint file, ensemble weight)
 MODEL_SPECS = [
@@ -55,12 +57,17 @@ def ensemble_predict(models, x):
 
 
 def preprocess(img):
+    """Keep the image's own size. The models are fully convolutional, but they need
+    height and width divisible by 32, so pad (not resize) and crop back afterwards."""
     img = img.convert("L")
-    if img.size != (WIDTH, HEIGHT):
-        img = img.resize((WIDTH, HEIGHT))
+    w, h = img.size
     arr = np.asarray(img, dtype=np.float32) / 255.0
     arr = (arr - arr.mean()) / max(float(arr.std()), 0.05)
-    return img, torch.from_numpy(arr[None, None].copy())
+    x = torch.from_numpy(arr[None, None].copy())
+    pad_h, pad_w = (-h) % 32, (-w) % 32
+    if pad_h or pad_w:
+        x = F.pad(x, (0, pad_w, 0, pad_h), mode="replicate")
+    return img, x, (h, w)
 
 
 st.title("Industrial Surface Defect Segmentation")
@@ -68,13 +75,13 @@ st.caption("U-Net (EfficientNet-B3) 70% + FPN (ResNet34) 30%, with flip TTA. "
            "Colours: A red, B green, C blue, D yellow.")
 
 models = load_models()
-upload = st.file_uploader("Upload a surface image (128x800)", type=["jpg", "jpeg", "png"])
+upload = st.file_uploader("Upload a surface image (any size)", type=["jpg", "jpeg", "png"])
 
 if upload is not None:
-    gray, x = preprocess(Image.open(upload))
+    gray, x, (h, w) = preprocess(Image.open(upload))
     with st.spinner("Predicting..."):
         seg, cls = ensemble_predict(models, x)
-    seg, cls = seg[0].numpy(), cls[0].numpy()
+    seg, cls = seg[0, :, :h, :w].numpy(), cls[0].numpy()   # crop padding away
 
     overlay = np.stack([np.asarray(gray)] * 3, axis=-1).astype(np.float32)
     rows = []
@@ -92,3 +99,4 @@ if upload is not None:
     st.image(Image.fromarray(overlay.astype(np.uint8)),
              caption="Predicted defects", use_container_width=True)
     st.dataframe(pd.DataFrame(rows), hide_index=True, use_container_width=True)
+
